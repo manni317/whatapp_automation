@@ -1,11 +1,12 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Slider } from "@/components/ui/slider";
 import { Progress } from "@/components/ui/progress";
@@ -40,6 +41,13 @@ import {
     X,
     FileText,
     Upload,
+    Users,
+    FileSpreadsheet,
+    StopCircle,
+    History,
+    RotateCcw,
+    CalendarClock,
+    Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 import { createAppSocket } from "@/lib/socket-client";
@@ -50,13 +58,13 @@ import { SessionGuard } from "@/components/dashboard/session-guard";
 
 interface BroadcastProgress {
     broadcastId: string;
-    status: "running" | "completed";
+    status: "running" | "completed" | "cancelled";
     total: number;
     sent: number;
     failed: number;
     current?: string | null;
     progress?: number;
-    errors?: { jid: string; error: string }[];
+    errors?: { jid: string; name?: string; error: string }[];
     startedAt?: string;
     completedAt?: string;
 }
@@ -70,6 +78,87 @@ interface BroadcastTemplate {
     updatedAt: string;
 }
 
+interface RecipientList {
+    id: string;
+    name: string;
+    contacts: string;
+    updatedAt: string;
+}
+
+interface BroadcastHistoryItem {
+    id: string;
+    broadcastId: string;
+    sessionId: string;
+    templateName: string | null;
+    message: string | null;
+    imageUrl: string | null;
+    videoUrl: string | null;
+    total: number;
+    sent: number;
+    failed: number;
+    status: "SCHEDULED" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED";
+    errors: { jid: string; name?: string; error: string }[] | null;
+    scheduledAt: string | null;
+    createdAt: string;
+}
+
+interface ParsedRecipient {
+    jid: string;
+    name?: string;
+}
+
+function normalizePhoneToJid(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (trimmed.includes("@")) return trimmed;
+    let digits = trimmed.replace(/\D/g, "");
+    if (digits.length === 11 && digits.startsWith("0")) {
+        digits = digits.slice(1);
+    }
+    if (digits.length === 10) {
+        digits = `91${digits}`;
+    }
+    return digits ? `${digits}@s.whatsapp.net` : "";
+}
+
+function parseContactLines(text: string): ParsedRecipient[] {
+    const seen = new Set<string>();
+    const result: ParsedRecipient[] = [];
+
+    const lines = text.split(/\r?\n/);
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+
+        // Check if line has comma/tab/semicolon separating number & name
+        const parts = line.split(/[,;\t]+/).map((p) => p.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+            const firstDigits = parts[0].replace(/\D/g, "");
+            const secondDigits = parts[1].replace(/\D/g, "");
+            let phonePart = parts[0];
+            let namePart: string | undefined = parts[1];
+
+            // Support "Name, 9876543210" as well as "9876543210, Name"
+            if (firstDigits.length < 7 && (secondDigits.length >= 7 || parts[1].includes("@"))) {
+                phonePart = parts[1];
+                namePart = parts[0];
+            }
+
+            const jid = normalizePhoneToJid(phonePart);
+            if (!jid || seen.has(jid)) continue;
+            seen.add(jid);
+            result.push({ jid, name: namePart });
+        } else {
+            const jid = normalizePhoneToJid(line);
+            if (!jid || seen.has(jid)) continue;
+            seen.add(jid);
+            result.push({ jid });
+        }
+    }
+
+    return result;
+}
+
 export default function BroadcastPage() {
     const { sessionId } = useSession();
     const [contacts, setContacts] = useState("");
@@ -78,9 +167,14 @@ export default function BroadcastPage() {
     const [videoUrl, setVideoUrl] = useState<string | null>(null);
     const [delay, setDelay] = useState([2000]);
     const [loading, setLoading] = useState(false);
+    const [cancelling, setCancelling] = useState(false);
     const [uploadingImage, setUploadingImage] = useState(false);
     const [uploadingVideo, setUploadingVideo] = useState(false);
     const [broadcastProgress, setBroadcastProgress] = useState<BroadcastProgress | null>(null);
+
+    // Scheduling state
+    const [scheduleEnabled, setScheduleEnabled] = useState(false);
+    const [scheduledAt, setScheduledAt] = useState("");
 
     // Templates state
     const [templates, setTemplates] = useState<BroadcastTemplate[]>([]);
@@ -89,24 +183,61 @@ export default function BroadcastPage() {
     const [templateName, setTemplateName] = useState("");
     const [savingTemplate, setSavingTemplate] = useState(false);
 
+    // Recipient lists state
+    const [recipientLists, setRecipientLists] = useState<RecipientList[]>([]);
+    const [selectedListId, setSelectedListId] = useState<string>("");
+    const [saveListDialogOpen, setSaveListDialogOpen] = useState(false);
+    const [listName, setListName] = useState("");
+    const [savingList, setSavingList] = useState(false);
+
+    // Broadcast history state
+    const [histories, setHistories] = useState<BroadcastHistoryItem[]>([]);
+    const [loadingHistory, setLoadingHistory] = useState(false);
+
     const socketRef = useRef<Socket | null>(null);
     const imageInputRef = useRef<HTMLInputElement | null>(null);
     const videoInputRef = useRef<HTMLInputElement | null>(null);
+    const csvInputRef = useRef<HTMLInputElement | null>(null);
+
+    const parsedRecipients = useMemo(() => parseContactLines(contacts), [contacts]);
 
     const fetchTemplates = async () => {
         try {
             const res = await fetch("/api/templates");
             const data = await res.json();
-            if (res.ok && data.status) {
-                setTemplates(data.data || []);
-            }
+            if (res.ok && data.status) setTemplates(data.data || []);
         } catch {
-            // Non-fatal on initial load
+            // non-fatal
+        }
+    };
+
+    const fetchRecipientLists = async () => {
+        try {
+            const res = await fetch("/api/recipient-lists");
+            const data = await res.json();
+            if (res.ok && data.status) setRecipientLists(data.data || []);
+        } catch {
+            // non-fatal
+        }
+    };
+
+    const fetchHistory = async () => {
+        setLoadingHistory(true);
+        try {
+            const res = await fetch("/api/broadcast-history");
+            const data = await res.json();
+            if (res.ok && data.status) setHistories(data.data || []);
+        } catch {
+            // non-fatal
+        } finally {
+            setLoadingHistory(false);
         }
     };
 
     useEffect(() => {
         fetchTemplates();
+        fetchRecipientLists();
+        fetchHistory();
     }, []);
 
     useEffect(() => {
@@ -123,11 +254,18 @@ export default function BroadcastPage() {
 
             if (data.status === "completed") {
                 setLoading(false);
+                setCancelling(false);
+                fetchHistory();
                 if (data.failed === 0) {
                     toast.success(`Broadcast selesai! ${data.sent} pesan terkirim.`);
                 } else {
                     toast.warning(`Broadcast selesai. ${data.sent} terkirim, ${data.failed} gagal.`);
                 }
+            } else if (data.status === "cancelled") {
+                setLoading(false);
+                setCancelling(false);
+                fetchHistory();
+                toast.info(`Broadcast cancelled (${data.sent} sent before stop).`);
             }
         });
 
@@ -138,6 +276,7 @@ export default function BroadcastPage() {
         };
     }, [sessionId]);
 
+    // --- Template handlers ---
     const handleSelectTemplate = (id: string) => {
         setSelectedTemplateId(id);
         const tpl = templates.find((t) => t.id === id);
@@ -170,11 +309,8 @@ export default function BroadcastPage() {
             const data = await res.json();
 
             if (res.ok && data.status) {
-                if (kind === "image") {
-                    setImageUrl(data.data.url);
-                } else {
-                    setVideoUrl(data.data.url);
-                }
+                if (kind === "image") setImageUrl(data.data.url);
+                else setVideoUrl(data.data.url);
                 toast.success(`${kind === "image" ? "Image" : "Video"} uploaded`);
             } else {
                 toast.error(data.message || `Failed to upload ${kind}`);
@@ -187,9 +323,7 @@ export default function BroadcastPage() {
     };
 
     const handleSaveNewTemplate = async () => {
-        if (!templateName.trim()) {
-            return toast.error("Please enter a template name");
-        }
+        if (!templateName.trim()) return toast.error("Please enter a template name");
         if (!message.trim() && !imageUrl && !videoUrl) {
             return toast.error("Add a message, image, or video before saving");
         }
@@ -258,9 +392,7 @@ export default function BroadcastPage() {
         if (!selectedTemplateId) return;
         const tpl = templates.find((t) => t.id === selectedTemplateId);
         try {
-            const res = await fetch(`/api/templates/${selectedTemplateId}`, {
-                method: "DELETE",
-            });
+            const res = await fetch(`/api/templates/${selectedTemplateId}`, { method: "DELETE" });
             const data = await res.json();
             if (res.ok && data.status) {
                 toast.success(`Template "${tpl?.name || ""}" deleted`);
@@ -274,56 +406,169 @@ export default function BroadcastPage() {
         }
     };
 
+    // --- Recipient List & CSV handlers ---
+    const handleSelectRecipientList = (id: string) => {
+        setSelectedListId(id);
+        const list = recipientLists.find((l) => l.id === id);
+        if (!list) return;
+        setContacts(list.contacts);
+        toast.success(`List "${list.name}" loaded`);
+    };
+
+    const handleSaveNewList = async () => {
+        if (!listName.trim()) return toast.error("Please enter a list name");
+        if (!contacts.trim()) return toast.error("Add some numbers before saving");
+
+        setSavingList(true);
+        try {
+            const res = await fetch("/api/recipient-lists", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: listName.trim(), contacts: contacts.trim() }),
+            });
+            const data = await res.json();
+            if (res.ok && data.status) {
+                toast.success(`List "${data.data.name}" saved`);
+                setRecipientLists((prev) => [data.data, ...prev]);
+                setSelectedListId(data.data.id);
+                setListName("");
+                setSaveListDialogOpen(false);
+            } else {
+                toast.error(data.message || "Failed to save list");
+            }
+        } catch {
+            toast.error("Error saving list");
+        } finally {
+            setSavingList(false);
+        }
+    };
+
+    const handleUpdateList = async () => {
+        if (!selectedListId || !contacts.trim()) return;
+        setSavingList(true);
+        try {
+            const res = await fetch(`/api/recipient-lists/${selectedListId}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ contacts: contacts.trim() }),
+            });
+            const data = await res.json();
+            if (res.ok && data.status) {
+                toast.success(`List "${data.data.name}" updated`);
+                setRecipientLists((prev) => prev.map((l) => (l.id === selectedListId ? data.data : l)));
+            } else {
+                toast.error(data.message || "Failed to update list");
+            }
+        } catch {
+            toast.error("Error updating list");
+        } finally {
+            setSavingList(false);
+        }
+    };
+
+    const handleDeleteList = async () => {
+        if (!selectedListId) return;
+        const list = recipientLists.find((l) => l.id === selectedListId);
+        try {
+            const res = await fetch(`/api/recipient-lists/${selectedListId}`, { method: "DELETE" });
+            const data = await res.json();
+            if (res.ok && data.status) {
+                toast.success(`List "${list?.name || ""}" deleted`);
+                setRecipientLists((prev) => prev.filter((l) => l.id !== selectedListId));
+                setSelectedListId("");
+            } else {
+                toast.error(data.message || "Failed to delete list");
+            }
+        } catch {
+            toast.error("Error deleting list");
+        }
+    };
+
+    const handleCsvImport = async (file: File) => {
+        try {
+            const text = await file.text();
+            const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            // Skip common CSV header row if present
+            const filtered = rawLines.filter((line, idx) => {
+                if (idx === 0 && /^(phone|number|mobile|contact|name)/i.test(line)) return false;
+                return true;
+            });
+
+            const combined = contacts.trim() ? `${contacts.trim()}\n${filtered.join("\n")}` : filtered.join("\n");
+            const deduped = parseContactLines(combined);
+            const formatted = deduped
+                .map((r) => {
+                    const num = r.jid.replace("@s.whatsapp.net", "");
+                    return r.name ? `${num}, ${r.name}` : num;
+                })
+                .join("\n");
+
+            setContacts(formatted);
+            toast.success(`Imported ${deduped.length} unique numbers`);
+        } catch {
+            toast.error("Failed to read file");
+        }
+    };
+
+    const handleDeduplicate = () => {
+        const formatted = parsedRecipients
+            .map((r) => {
+                const num = r.jid.replace("@s.whatsapp.net", "");
+                return r.name ? `${num}, ${r.name}` : num;
+            })
+            .join("\n");
+        setContacts(formatted);
+        toast.success(`Cleaned list: ${parsedRecipients.length} unique recipients`);
+    };
+
+    // --- Broadcast Send / Cancel / Retry ---
     const handleSend = async () => {
         if (!sessionId) return toast.error("No active session found");
         if (!message.trim() && !imageUrl && !videoUrl) {
             return toast.error("Add a message, image, or video");
         }
+        if (parsedRecipients.length === 0) {
+            return toast.error("No valid recipients specified");
+        }
+        if (scheduleEnabled && !scheduledAt) {
+            return toast.error("Please select a date & time to schedule");
+        }
+
         setLoading(true);
-        setBroadcastProgress(null);
+        if (!scheduleEnabled) {
+            setBroadcastProgress(null);
+        }
+
+        const activeTpl = templates.find((t) => t.id === selectedTemplateId);
 
         try {
-            const normalizeRecipient = (raw: string) => {
-                if (raw.includes("@")) return raw;
-                let digits = raw.replace(/\D/g, "");
-                if (digits.length === 11 && digits.startsWith("0")) {
-                    digits = digits.slice(1);
-                }
-                if (digits.length === 10) {
-                    digits = `91${digits}`;
-                }
-                return `${digits}@s.whatsapp.net`;
-            };
-
-            const recipients = contacts
-                .split(/[\n,]+/)
-                .map((s) => s.trim())
-                .filter(Boolean)
-                .map(normalizeRecipient)
-                .filter((jid) => jid !== "@s.whatsapp.net");
-
-            if (recipients.length === 0) {
-                toast.error("No recipients specified");
-                setLoading(false);
-                return;
-            }
-
             const res = await fetch(`/api/messages/${encodeURIComponent(sessionId)}/broadcast`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                    recipients,
+                    recipients: parsedRecipients,
+                    templateName: activeTpl?.name || null,
                     message: message.trim() || null,
                     imageUrl,
                     videoUrl,
                     delay: delay[0],
+                    scheduledAt: scheduleEnabled ? new Date(scheduledAt).toISOString() : null,
                 }),
             });
 
             const data = await res.json();
 
             if (res.ok) {
-                toast.info(`Broadcast dimulai untuk ${recipients.length} penerima...`);
+                if (data.scheduled) {
+                    toast.success(`Broadcast scheduled for ${parsedRecipients.length} recipients!`);
+                    setLoading(false);
+                    setScheduleEnabled(false);
+                    setScheduledAt("");
+                    fetchHistory();
+                } else {
+                    toast.info(`Broadcast dimulai untuk ${parsedRecipients.length} penerima...`);
+                    fetchHistory();
+                }
             } else {
                 toast.error(data.message || "Failed to start broadcast");
                 setLoading(false);
@@ -335,7 +580,59 @@ export default function BroadcastPage() {
         }
     };
 
-    const recipientCount = contacts.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).length;
+    const handleCancelBroadcast = async (broadcastId: string) => {
+        setCancelling(true);
+        try {
+            const res = await fetch(`/api/messages/broadcast/${encodeURIComponent(broadcastId)}/cancel`, {
+                method: "POST",
+            });
+            const data = await res.json();
+            if (res.ok) {
+                toast.info("Stopping broadcast...");
+                fetchHistory();
+            } else {
+                toast.error(data.message || "Could not cancel broadcast");
+                setCancelling(false);
+            }
+        } catch {
+            toast.error("Failed to cancel broadcast");
+            setCancelling(false);
+        }
+    };
+
+    const handleRetryFailed = (item: BroadcastHistoryItem) => {
+        const failedList = item.errors || [];
+        if (failedList.length === 0) return;
+
+        const formatted = failedList
+            .map((e) => {
+                const num = e.jid.replace("@s.whatsapp.net", "");
+                return e.name ? `${num}, ${e.name}` : num;
+            })
+            .join("\n");
+
+        setContacts(formatted);
+        setMessage(item.message || "");
+        setImageUrl(item.imageUrl || null);
+        setVideoUrl(item.videoUrl || null);
+        setSelectedTemplateId("");
+        toast.info(`Loaded ${failedList.length} failed recipients. Click Start Broadcast to retry.`);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+
+    const handleDeleteHistory = async (id: string) => {
+        try {
+            const res = await fetch(`/api/broadcast-history/${id}`, { method: "DELETE" });
+            if (res.ok) {
+                setHistories((prev) => prev.filter((h) => h.id !== id));
+                toast.success("History entry removed");
+            }
+        } catch {
+            toast.error("Failed to delete entry");
+        }
+    };
+
+    const recipientCount = parsedRecipients.length;
     const hasContent = Boolean(message.trim() || imageUrl || videoUrl);
 
     const formatJid = (jid: string) => {
@@ -349,7 +646,7 @@ export default function BroadcastPage() {
                 <div>
                     <h2 className="text-xl sm:text-3xl font-bold tracking-tight">Broadcast / Blast</h2>
                     <p className="text-muted-foreground text-sm mt-1">
-                        Kirim pesan massal dengan template tersimpan (Teks, Gambar, dan Video).
+                        Kirim pesan massal dengan template tersimpan (Teks, Gambar, Video), CSV import &amp; jadwal.
                     </p>
                 </div>
 
@@ -463,20 +760,128 @@ export default function BroadcastPage() {
                     {/* Recipients Card */}
                     <Card>
                         <CardHeader>
-                            <CardTitle>Recipients</CardTitle>
-                            <CardDescription>Enter phone numbers separated by comma or new line.</CardDescription>
+                            <div className="flex items-start justify-between gap-2">
+                                <div>
+                                    <CardTitle className="flex items-center gap-2">
+                                        <Users className="h-4 w-4" />
+                                        Recipients
+                                    </CardTitle>
+                                    <CardDescription>
+                                        10-digit numbers auto-add 91. Add optional name: <code className="text-xs">9876543210, Rahul</code>
+                                    </CardDescription>
+                                </div>
+                                <input
+                                    ref={csvInputRef}
+                                    type="file"
+                                    accept=".csv,.txt"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                        const file = e.target.files?.[0];
+                                        if (file) handleCsvImport(file);
+                                        e.target.value = "";
+                                    }}
+                                />
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={loading}
+                                    onClick={() => csvInputRef.current?.click()}
+                                >
+                                    <FileSpreadsheet className="mr-1.5 h-4 w-4" />
+                                    Import CSV/TXT
+                                </Button>
+                            </div>
                         </CardHeader>
                         <CardContent className="space-y-4">
+                            {/* Saved Recipient Lists Bar */}
+                            <div className="flex flex-wrap gap-2 items-center">
+                                <div className="flex-1 min-w-[160px]">
+                                    <Select
+                                        value={selectedListId}
+                                        onValueChange={handleSelectRecipientList}
+                                        disabled={loading}
+                                    >
+                                        <SelectTrigger className="h-8 text-xs">
+                                            <SelectValue placeholder="Load saved recipient list..." />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            {recipientLists.length === 0 ? (
+                                                <div className="px-3 py-2 text-xs text-muted-foreground">
+                                                    No saved lists yet
+                                                </div>
+                                            ) : (
+                                                recipientLists.map((list) => (
+                                                    <SelectItem key={list.id} value={list.id}>
+                                                        {list.name}
+                                                    </SelectItem>
+                                                ))
+                                            )}
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-8 text-xs"
+                                    disabled={loading || !contacts.trim() || savingList}
+                                    onClick={() => {
+                                        setListName("");
+                                        setSaveListDialogOpen(true);
+                                    }}
+                                >
+                                    <BookmarkPlus className="mr-1 h-3.5 w-3.5" />
+                                    Save List
+                                </Button>
+                                {selectedListId && (
+                                    <>
+                                        <Button
+                                            type="button"
+                                            variant="secondary"
+                                            size="sm"
+                                            className="h-8 text-xs"
+                                            disabled={loading || !contacts.trim() || savingList}
+                                            onClick={handleUpdateList}
+                                        >
+                                            <Save className="h-3.5 w-3.5" />
+                                        </Button>
+                                        <Button
+                                            type="button"
+                                            variant="destructive"
+                                            size="sm"
+                                            className="h-8 text-xs"
+                                            disabled={loading || savingList}
+                                            onClick={handleDeleteList}
+                                        >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                        </Button>
+                                    </>
+                                )}
+                            </div>
+
                             <div className="space-y-2">
-                                <Label>Target Numbers (e.g., 628123456789)</Label>
+                                <Label>Target Numbers (one per line)</Label>
                                 <Textarea
-                                    placeholder={"628123456789\n628987654321"}
-                                    className="min-h-[260px] font-mono text-sm"
+                                    placeholder={"9876543210\n9876543211, Rahul\n919876543212, Priya"}
+                                    className="min-h-[250px] font-mono text-sm"
                                     value={contacts}
                                     onChange={(e) => setContacts(e.target.value)}
                                     disabled={loading}
                                 />
-                                <p className="text-xs text-muted-foreground">{recipientCount} numbers identified</p>
+                                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                                    <span>{recipientCount} unique recipients identified</span>
+                                    {contacts.trim() && (
+                                        <button
+                                            type="button"
+                                            className="text-primary hover:underline"
+                                            disabled={loading}
+                                            onClick={handleDeduplicate}
+                                        >
+                                            Clean &amp; Deduplicate
+                                        </button>
+                                    )}
+                                </div>
                             </div>
                         </CardContent>
                     </Card>
@@ -491,10 +896,16 @@ export default function BroadcastPage() {
                         </CardHeader>
                         <CardContent className="space-y-4">
                             <div className="space-y-2">
-                                <Label>Message / Caption</Label>
+                                <div className="flex items-center justify-between">
+                                    <Label>Message / Caption</Label>
+                                    <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+                                        <Sparkles className="h-3 w-3 text-amber-500" />
+                                        Use <code className="bg-muted px-1 rounded">{"{name}"}</code> for personalization
+                                    </span>
+                                </div>
                                 <Textarea
-                                    placeholder="Type your message or media caption here..."
-                                    className="min-h-[130px]"
+                                    placeholder="Hi {name}, check out our latest offer!"
+                                    className="min-h-[120px]"
                                     value={message}
                                     onChange={(e) => setMessage(e.target.value)}
                                     disabled={loading}
@@ -554,7 +965,7 @@ export default function BroadcastPage() {
                                             <img
                                                 src={imageUrl}
                                                 alt="Template attachment"
-                                                className="w-full h-32 object-cover"
+                                                className="w-full h-28 object-cover"
                                             />
                                         </div>
                                     ) : (
@@ -562,7 +973,7 @@ export default function BroadcastPage() {
                                             type="button"
                                             variant="outline"
                                             size="sm"
-                                            className="w-full h-24 border-dashed flex-col gap-1"
+                                            className="w-full h-20 border-dashed flex-col gap-1"
                                             disabled={loading || uploadingImage}
                                             onClick={() => imageInputRef.current?.click()}
                                         >
@@ -604,7 +1015,7 @@ export default function BroadcastPage() {
                                             <video
                                                 src={videoUrl}
                                                 controls
-                                                className="w-full h-32 object-contain"
+                                                className="w-full h-28 object-contain"
                                             />
                                         </div>
                                     ) : (
@@ -612,7 +1023,7 @@ export default function BroadcastPage() {
                                             type="button"
                                             variant="outline"
                                             size="sm"
-                                            className="w-full h-24 border-dashed flex-col gap-1"
+                                            className="w-full h-20 border-dashed flex-col gap-1"
                                             disabled={loading || uploadingVideo}
                                             onClick={() => videoInputRef.current?.click()}
                                         >
@@ -635,7 +1046,7 @@ export default function BroadcastPage() {
                                 </p>
                             )}
 
-                            <div className="space-y-4 pt-2">
+                            <div className="space-y-3 pt-1">
                                 <div className="space-y-2">
                                     <Label>Delay: {(delay[0] / 1000).toFixed(1)}s</Label>
                                     <Slider
@@ -652,25 +1063,70 @@ export default function BroadcastPage() {
                                     </p>
                                 </div>
 
-                                <Button
-                                    className="w-full"
-                                    onClick={handleSend}
-                                    disabled={
-                                        loading ||
-                                        uploadingImage ||
-                                        uploadingVideo ||
-                                        !sessionId ||
-                                        recipientCount === 0 ||
-                                        !hasContent
-                                    }
-                                >
-                                    {loading ? (
-                                        <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                                    ) : (
-                                        <Send className="mr-2 h-4 w-4" />
+                                {/* Schedule Toggle */}
+                                <div className="border rounded-lg p-3 space-y-2 bg-muted/20">
+                                    <div className="flex items-center justify-between">
+                                        <Label htmlFor="schedule-switch" className="text-xs flex items-center gap-1.5 cursor-pointer">
+                                            <CalendarClock className="h-3.5 w-3.5 text-primary" />
+                                            Schedule for Later
+                                        </Label>
+                                        <Switch
+                                            id="schedule-switch"
+                                            checked={scheduleEnabled}
+                                            onCheckedChange={setScheduleEnabled}
+                                            disabled={loading}
+                                        />
+                                    </div>
+                                    {scheduleEnabled && (
+                                        <Input
+                                            type="datetime-local"
+                                            value={scheduledAt}
+                                            onChange={(e) => setScheduledAt(e.target.value)}
+                                            disabled={loading}
+                                            className="h-8 text-xs"
+                                        />
                                     )}
-                                    {loading ? "Broadcasting..." : "Start Broadcast"}
-                                </Button>
+                                </div>
+
+                                <div className="flex gap-2">
+                                    <Button
+                                        className="flex-1"
+                                        onClick={handleSend}
+                                        disabled={
+                                            loading ||
+                                            uploadingImage ||
+                                            uploadingVideo ||
+                                            !sessionId ||
+                                            recipientCount === 0 ||
+                                            !hasContent
+                                        }
+                                    >
+                                        {loading ? (
+                                            <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+                                        ) : scheduleEnabled ? (
+                                            <CalendarClock className="mr-2 h-4 w-4" />
+                                        ) : (
+                                            <Send className="mr-2 h-4 w-4" />
+                                        )}
+                                        {loading
+                                            ? "Broadcasting..."
+                                            : scheduleEnabled
+                                            ? "Schedule Broadcast"
+                                            : "Start Broadcast"}
+                                    </Button>
+
+                                    {broadcastProgress?.status === "running" && (
+                                        <Button
+                                            type="button"
+                                            variant="destructive"
+                                            disabled={cancelling}
+                                            onClick={() => handleCancelBroadcast(broadcastProgress.broadcastId)}
+                                        >
+                                            <StopCircle className="mr-1.5 h-4 w-4" />
+                                            {cancelling ? "Stopping..." : "Cancel"}
+                                        </Button>
+                                    )}
+                                </div>
                             </div>
                         </CardContent>
                     </Card>
@@ -684,29 +1140,53 @@ export default function BroadcastPage() {
                                 ? broadcastProgress.failed === 0
                                     ? "border-green-500/30 bg-green-50/30 dark:bg-green-950/10"
                                     : "border-yellow-500/30 bg-yellow-50/30 dark:bg-yellow-950/10"
+                                : broadcastProgress.status === "cancelled"
+                                ? "border-red-500/30 bg-red-50/30 dark:bg-red-950/10"
                                 : "border-blue-500/30 bg-blue-50/30 dark:bg-blue-950/10"
                         }`}
                     >
                         <CardHeader className="pb-3">
-                            <CardTitle className="flex items-center gap-2 text-lg">
-                                {broadcastProgress.status === "running" ? (
-                                    <>
-                                        <Radio className="h-5 w-5 text-blue-500 animate-pulse" />
-                                        <span>Broadcast In Progress</span>
-                                    </>
-                                ) : broadcastProgress.failed === 0 ? (
-                                    <>
-                                        <CheckCircle2 className="h-5 w-5 text-green-500" />
-                                        <span>Broadcast Completed</span>
-                                    </>
-                                ) : (
-                                    <>
-                                        <AlertTriangle className="h-5 w-5 text-yellow-500" />
-                                        <span>Broadcast Completed with Errors</span>
-                                    </>
+                            <div className="flex items-center justify-between gap-2">
+                                <div>
+                                    <CardTitle className="flex items-center gap-2 text-lg">
+                                        {broadcastProgress.status === "running" ? (
+                                            <>
+                                                <Radio className="h-5 w-5 text-blue-500 animate-pulse" />
+                                                <span>Broadcast In Progress</span>
+                                            </>
+                                        ) : broadcastProgress.status === "cancelled" ? (
+                                            <>
+                                                <StopCircle className="h-5 w-5 text-red-500" />
+                                                <span>Broadcast Cancelled</span>
+                                            </>
+                                        ) : broadcastProgress.failed === 0 ? (
+                                            <>
+                                                <CheckCircle2 className="h-5 w-5 text-green-500" />
+                                                <span>Broadcast Completed</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <AlertTriangle className="h-5 w-5 text-yellow-500" />
+                                                <span>Broadcast Completed with Errors</span>
+                                            </>
+                                        )}
+                                    </CardTitle>
+                                    <CardDescription>ID: {broadcastProgress.broadcastId}</CardDescription>
+                                </div>
+
+                                {broadcastProgress.status === "running" && (
+                                    <Button
+                                        type="button"
+                                        variant="destructive"
+                                        size="sm"
+                                        disabled={cancelling}
+                                        onClick={() => handleCancelBroadcast(broadcastProgress.broadcastId)}
+                                    >
+                                        <StopCircle className="mr-1.5 h-4 w-4" />
+                                        {cancelling ? "Stopping..." : "Cancel Broadcast"}
+                                    </Button>
                                 )}
-                            </CardTitle>
-                            <CardDescription>ID: {broadcastProgress.broadcastId}</CardDescription>
+                            </div>
                         </CardHeader>
                         <CardContent className="space-y-4">
                             <div className="space-y-2">
@@ -751,7 +1231,7 @@ export default function BroadcastPage() {
                                 </div>
                             )}
 
-                            {broadcastProgress.status === "completed" &&
+                            {broadcastProgress.status !== "running" &&
                                 broadcastProgress.errors &&
                                 broadcastProgress.errors.length > 0 && (
                                     <div className="space-y-2">
@@ -777,6 +1257,116 @@ export default function BroadcastPage() {
                         </CardContent>
                     </Card>
                 )}
+
+                {/* Broadcast History & Scheduled Card */}
+                <Card>
+                    <CardHeader className="pb-3">
+                        <div className="flex items-center justify-between">
+                            <div>
+                                <CardTitle className="text-base flex items-center gap-2">
+                                    <History className="h-4 w-4 text-primary" />
+                                    Broadcast History &amp; Scheduled
+                                </CardTitle>
+                                <CardDescription>
+                                    Recent broadcasts, scheduled blasts, and 1-click retry for failed recipients.
+                                </CardDescription>
+                            </div>
+                            <Button variant="ghost" size="sm" onClick={fetchHistory} disabled={loadingHistory}>
+                                <RefreshCw className={`h-4 w-4 ${loadingHistory ? "animate-spin" : ""}`} />
+                            </Button>
+                        </div>
+                    </CardHeader>
+                    <CardContent>
+                        {histories.length === 0 ? (
+                            <p className="text-sm text-muted-foreground py-4 text-center">
+                                No broadcasts recorded yet.
+                            </p>
+                        ) : (
+                            <div className="space-y-2">
+                                {histories.map((item) => (
+                                    <div
+                                        key={item.id}
+                                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 border rounded-lg text-sm"
+                                    >
+                                        <div className="space-y-1 min-w-0">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Badge
+                                                    variant={
+                                                        item.status === "COMPLETED"
+                                                            ? "default"
+                                                            : item.status === "RUNNING" || item.status === "SCHEDULED"
+                                                            ? "secondary"
+                                                            : "destructive"
+                                                    }
+                                                    className="text-[10px]"
+                                                >
+                                                    {item.status}
+                                                </Badge>
+                                                <span className="font-medium truncate">
+                                                    {item.templateName || (item.message ? item.message.slice(0, 40) : "Media Broadcast")}
+                                                </span>
+                                                {item.imageUrl && (
+                                                    <Badge variant="outline" className="text-[10px]">Image</Badge>
+                                                )}
+                                                {item.videoUrl && (
+                                                    <Badge variant="outline" className="text-[10px]">Video</Badge>
+                                                )}
+                                            </div>
+                                            <div className="text-xs text-muted-foreground flex flex-wrap gap-3">
+                                                <span>Total: {item.total}</span>
+                                                <span className="text-green-600">Sent: {item.sent}</span>
+                                                <span className="text-red-500">Failed: {item.failed}</span>
+                                                {item.status === "SCHEDULED" && item.scheduledAt ? (
+                                                    <span>
+                                                        Scheduled: {new Date(item.scheduledAt).toLocaleString()}
+                                                    </span>
+                                                ) : (
+                                                    <span>{new Date(item.createdAt).toLocaleString()}</span>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        <div className="flex items-center gap-2 shrink-0">
+                                            {(item.status === "RUNNING" || item.status === "SCHEDULED") && (
+                                                <Button
+                                                    type="button"
+                                                    variant="destructive"
+                                                    size="sm"
+                                                    onClick={() => handleCancelBroadcast(item.broadcastId)}
+                                                >
+                                                    <StopCircle className="mr-1 h-3.5 w-3.5" />
+                                                    Cancel
+                                                </Button>
+                                            )}
+                                            {item.failed > 0 && item.errors && item.errors.length > 0 && (
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="sm"
+                                                    onClick={() => handleRetryFailed(item)}
+                                                >
+                                                    <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                                                    Retry Failed ({item.failed})
+                                                </Button>
+                                            )}
+                                            {item.status !== "RUNNING" && (
+                                                <Button
+                                                    type="button"
+                                                    variant="ghost"
+                                                    size="icon"
+                                                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                                    onClick={() => handleDeleteHistory(item.id)}
+                                                >
+                                                    <Trash2 className="h-3.5 w-3.5" />
+                                                </Button>
+                                            )}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </CardContent>
+                </Card>
             </div>
 
             {/* Save Template Dialog */}
@@ -806,6 +1396,38 @@ export default function BroadcastPage() {
                         </Button>
                         <Button onClick={handleSaveNewTemplate} disabled={savingTemplate || !templateName.trim()}>
                             {savingTemplate ? "Saving..." : "Save Template"}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+
+            {/* Save Recipient List Dialog */}
+            <Dialog open={saveListDialogOpen} onOpenChange={setSaveListDialogOpen}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Save Recipient List</DialogTitle>
+                        <DialogDescription>
+                            Save these numbers so you can load this group anytime with 1 click.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-2 py-2">
+                        <Label htmlFor="list-name">List Name</Label>
+                        <Input
+                            id="list-name"
+                            placeholder="e.g., VIP Clients"
+                            value={listName}
+                            onChange={(e) => setListName(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === "Enter") handleSaveNewList();
+                            }}
+                        />
+                    </div>
+                    <DialogFooter>
+                        <Button variant="outline" onClick={() => setSaveListDialogOpen(false)} disabled={savingList}>
+                            Cancel
+                        </Button>
+                        <Button onClick={handleSaveNewList} disabled={savingList || !listName.trim()}>
+                            {savingList ? "Saving..." : "Save List"}
                         </Button>
                     </DialogFooter>
                 </DialogContent>

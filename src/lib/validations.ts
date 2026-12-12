@@ -14,13 +14,23 @@ export const messageContentSchema = z.union([
     z.object({ document: z.object({ url: z.string() }), mimetype: z.string().optional(), fileName: z.string().optional() }),
 ]);
 
+export const broadcastRecipientSchema = z.union([
+    z.string(),
+    z.object({
+        jid: z.string().min(1),
+        name: z.string().optional().nullable(),
+    }),
+]);
+
 export const broadcastSchema = z.object({
     sessionId: z.string().min(1),
-    recipients: z.array(z.string()).min(1),
+    recipients: z.array(broadcastRecipientSchema).min(1),
+    templateName: z.string().optional().nullable(),
     message: z.string().optional().nullable(),
     imageUrl: z.string().optional().nullable(),
     videoUrl: z.string().optional().nullable(),
-    delay: z.number().min(500).max(60000).optional().default(2000)
+    delay: z.number().min(500).max(60000).optional().default(2000),
+    scheduledAt: z.string().optional().nullable(),
 });
 
 export const stickerSchema = z.object({

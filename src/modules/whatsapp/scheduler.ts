@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma";
 import { waManager } from "./manager";
 import { logger } from "@/lib/logger";
 import { userPlanAllows } from "@/lib/plans-store";
+import { loadBroadcastMediaBuffer, startBroadcastJob } from "@/lib/broadcast-helper";
 
 const checkScheduledMessages = async () => {
     try {
@@ -72,6 +73,58 @@ const checkScheduledMessages = async () => {
             } else {
                 logger.warn("Scheduler", `Session ${msg.sessionId} not connected for scheduled msg ${msg.id}`);
                 // Optionally mark as failed or leave pending
+            }
+        }
+
+        // Check scheduled bulk broadcasts
+        const dueBroadcasts = await prisma.broadcastHistory.findMany({
+            where: {
+                status: "SCHEDULED",
+                scheduledAt: { lte: now }
+            },
+            include: { user: { select: { id: true, role: true } } }
+        });
+
+        for (const bc of dueBroadcasts) {
+            if (!(await userPlanAllows(bc.userId, "broadcast"))) {
+                logger.debug("Scheduler", `Skip scheduled broadcast ${bc.broadcastId}: plan does not allow broadcast`);
+                continue;
+            }
+
+            const instance = waManager.getInstance(bc.sessionId);
+            if (!instance?.socket) {
+                logger.warn("Scheduler", `Session ${bc.sessionId} not connected for scheduled broadcast ${bc.broadcastId}`);
+                continue;
+            }
+
+            try {
+                const [imageBuffer, videoBuffer] = await Promise.all([
+                    loadBroadcastMediaBuffer(bc.imageUrl, bc.user.id, bc.user.role),
+                    loadBroadcastMediaBuffer(bc.videoUrl, bc.user.id, bc.user.role),
+                ]);
+
+                const recipients = Array.isArray(bc.recipients) ? (bc.recipients as any[]) : [];
+                startBroadcastJob({
+                    broadcastId: bc.broadcastId,
+                    socket: instance.socket,
+                    sessionId: bc.sessionId,
+                    userId: bc.userId,
+                    templateName: bc.templateName,
+                    recipients,
+                    message: bc.message,
+                    imageUrl: bc.imageUrl,
+                    videoUrl: bc.videoUrl,
+                    imageBuffer,
+                    videoBuffer,
+                    delay: bc.delay,
+                });
+                logger.success("Scheduler", `Launched scheduled broadcast ${bc.broadcastId}`);
+            } catch (err) {
+                logger.error("Scheduler", `Failed to launch scheduled broadcast ${bc.broadcastId}`, err);
+                await prisma.broadcastHistory.update({
+                    where: { id: bc.id },
+                    data: { status: "FAILED", completedAt: new Date() }
+                });
             }
         }
     } catch (e: any) {

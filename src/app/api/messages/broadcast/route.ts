@@ -3,7 +3,12 @@ import { waManager } from "@/modules/whatsapp/manager";
 import { broadcastSchema } from "@/lib/validations";
 import { canAccessSession } from "@/lib/api-auth";
 import { enforceApiQuota } from "@/lib/rate-limit";
-import { buildBroadcastPayloads, loadBroadcastMediaBuffer, startBroadcastJob } from "@/lib/broadcast-helper";
+import {
+    buildBroadcastPayloads,
+    loadBroadcastMediaBuffer,
+    normalizeRecipients,
+    startBroadcastJob,
+} from "@/lib/broadcast-helper";
 
 /**
  * @deprecated This endpoint is deprecated. Use POST /api/messages/{sessionId}/broadcast instead.
@@ -21,7 +26,7 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ error: parseResult.error.flatten() }, { status: 400 });
         }
 
-        const { sessionId, recipients, message, imageUrl, videoUrl, delay } = parseResult.data;
+        const { sessionId, recipients, templateName, message, imageUrl, videoUrl, delay } = parseResult.data;
 
         const canAccess = await canAccessSession(user.id, user.role, sessionId);
         if (!canAccess) {
@@ -31,6 +36,11 @@ export async function POST(request: NextRequest) {
         const instance = waManager.getInstance(sessionId);
         if (!instance?.socket) {
             return NextResponse.json({ status: false, message: "Session not ready", error: "Session not ready" }, { status: 503 });
+        }
+
+        const normalizedRecipients = normalizeRecipients(recipients);
+        if (normalizedRecipients.length === 0) {
+            return NextResponse.json({ status: false, message: "No valid recipients", error: "No recipients" }, { status: 400 });
         }
 
         let imageBuffer: Buffer | null = null;
@@ -47,8 +57,8 @@ export async function POST(request: NextRequest) {
             );
         }
 
-        const payloads = buildBroadcastPayloads({ message, imageBuffer, videoBuffer });
-        if (payloads.length === 0) {
+        const samplePayloads = buildBroadcastPayloads({ message, imageBuffer, videoBuffer });
+        if (samplePayloads.length === 0) {
             return NextResponse.json(
                 { status: false, message: "Message, image, or video is required", error: "Empty broadcast" },
                 { status: 400 }
@@ -58,12 +68,22 @@ export async function POST(request: NextRequest) {
         const broadcastId = startBroadcastJob({
             socket: instance.socket,
             sessionId,
-            recipients,
-            payloads,
+            userId: user.id,
+            templateName,
+            recipients: normalizedRecipients,
+            message,
+            imageUrl,
+            videoUrl,
+            imageBuffer,
+            videoBuffer,
             delay,
         });
 
-        return NextResponse.json({ status: true, message: "Broadcast started", data: { broadcastId, total: recipients.length } });
+        return NextResponse.json({
+            status: true,
+            message: "Broadcast started",
+            data: { broadcastId, total: normalizedRecipients.length },
+        });
     } catch (e) {
         console.error("Broadcast error", e);
         return NextResponse.json({ status: false, message: "Failed to start broadcast", error: "Failed to start broadcast" }, { status: 500 });
