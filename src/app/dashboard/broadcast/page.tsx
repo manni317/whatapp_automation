@@ -283,14 +283,24 @@ export default function BroadcastPage() {
         setBroadcastProgress(null);
 
         try {
+            const normalizeRecipient = (raw: string) => {
+                if (raw.includes("@")) return raw;
+                let digits = raw.replace(/\D/g, "");
+                if (digits.length === 11 && digits.startsWith("0")) {
+                    digits = digits.slice(1);
+                }
+                if (digits.length === 10) {
+                    digits = `91${digits}`;
+                }
+                return `${digits}@s.whatsapp.net`;
+            };
+
             const recipients = contacts
                 .split(/[\n,]+/)
                 .map((s) => s.trim())
                 .filter(Boolean)
-                .map((s) => {
-                    if (!s.includes("@")) return `${s}@s.whatsapp.net`;
-                    return s;
-                });
+                .map(normalizeRecipient)
+                .filter((jid) => jid !== "@s.whatsapp.net");
 
             if (recipients.length === 0) {
                 toast.error("No recipients specified");

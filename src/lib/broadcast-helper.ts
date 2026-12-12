@@ -79,6 +79,20 @@ export function buildBroadcastPayloads(options: {
     return payloads;
 }
 
+export function normalizeRecipientJid(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (trimmed.includes("@")) return trimmed;
+    let digits = trimmed.replace(/\D/g, "");
+    if (digits.length === 11 && digits.startsWith("0")) {
+        digits = digits.slice(1);
+    }
+    if (digits.length === 10) {
+        digits = `91${digits}`;
+    }
+    return digits ? `${digits}@s.whatsapp.net` : "";
+}
+
 /**
  * Start a background broadcast loop and emit `broadcast.progress` Socket.IO events.
  */
@@ -89,7 +103,8 @@ export function startBroadcastJob(options: {
     payloads: AnyMessageContent[];
     delay?: number;
 }): string {
-    const { socket, sessionId, recipients, payloads, delay = 2000 } = options;
+    const { socket, sessionId, payloads, delay = 2000 } = options;
+    const recipients = options.recipients.map(normalizeRecipientJid).filter(Boolean);
     const io = (global as any).io;
     const broadcastId = `bc_${Date.now()}`;
     const total = recipients.length;
