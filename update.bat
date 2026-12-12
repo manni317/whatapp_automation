@@ -6,7 +6,7 @@ echo ==========================================
 echo   WA-AKG - Applying Update (Safe Mode)
 echo ==========================================
 echo.
-echo [1/3] Syncing database schema (existing data & sessions remain safe)...
+echo [1/3] Syncing database schema (existing data and sessions remain safe)...
 call npm run db:push
 if errorlevel 1 (
     echo.
